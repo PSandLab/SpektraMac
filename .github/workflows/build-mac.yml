@@ -1,0 +1,38 @@
+# Builds SpektraMac on a GitHub macOS 27 runner and uploads SpektraMac.app.zip as an artifact.
+name: Build SpektraMac
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27   # Apple Silicon, macOS 27, Xcode 27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build (ad-hoc signed, Release)
+        run: |
+          xcodebuild \
+            -project SpektraMac.xcodeproj \
+            -scheme SpektraMac \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Zip the app
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/Build/Products/Release/SpektraMac.app SpektraMac.app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpektraMac-macOS
+          path: SpektraMac.app.zip
+          retention-days: 30
