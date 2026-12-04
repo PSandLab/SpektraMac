@@ -1,8 +1,10 @@
 import AppKit
 import CoreTransferable
+import CryptoKit
 import Foundation
 import ImageIO
 import Observation
+import QuickLookThumbnailing
 import SpektraEngine
 import UniformTypeIdentifiers
 import Vision
@@ -17,12 +19,15 @@ final class PhotoModel {
         let message: String
     }
 
-    /// The open photo (on the engine's GPU), all of it or framed: its file name, size and preview
-    /// size, and what the metering marks found in it.
+    /// The open photo (on the engine's GPU), all of it or framed: its file, size and preview size,
+    /// and what the metering marks found in it.
     struct Photo: Identifiable {
         /// The same through a framing: it's the file that opened.
         var id = UUID()
-        let name: String
+        let url: URL
+        var name: String { url.lastPathComponent }
+        /// What the file holds, as ``PhotoModel/key(of:)`` gives it: what its edit is kept by.
+        let key: String
         let width: Int
         let height: Int
         let previewWidth: Int
@@ -34,7 +39,8 @@ final class PhotoModel {
         let wholeWidth: Int
         let wholeHeight: Int
         /// How that's turned and cropped, the crop in whole pixels. The photo's own, apart from the
-        /// controls: no preset or film's defaults has a framing, and the next photo opens whole.
+        /// controls: no preset or film's defaults has a framing, and the next photo opens whole
+        /// unless it was left framed (``PhotoModel/leftAs``).
         var framing = Framing.whole
 
         /// All of it, in its own pixels.
@@ -248,12 +254,33 @@ final class PhotoModel {
     private let defaults: UserDefaults
     /// Whether an opened photo goes to ``recentPhotos``: the tests' photos don't.
     private let addsToRecentPhotos: Bool
+    /// The file ``leftAs`` is kept in between launches: the app's is ``editsFile``. Nil keeps the
+    /// edits only until the model goes, as the tests have them.
+    private let editsFile: URL?
 
-    init(defaults: UserDefaults = .standard, addsToRecentPhotos: Bool = true) {
+    /// Where the app keeps each photo's edit between launches: in its own Application Support
+    /// folder, out of sight as its settings are.
+    static let editsFile = URL.applicationSupportDirectory.appending(path: "Edits.json")
+
+    init(defaults: UserDefaults = .standard, addsToRecentPhotos: Bool = true, editsFile: URL? = nil) {
         self.defaults = defaults
         self.addsToRecentPhotos = addsToRecentPhotos
+        self.editsFile = editsFile
+        if let order = defaults.string(forKey: Self.photoOrderKey).flatMap(PhotoOrder.init(rawValue:)) {
+            photoOrder = order
+        }
+        // No value yet until it's first chosen.
+        showsThumbnails = defaults.object(forKey: Self.showsThumbnailsKey) as? Bool ?? true
         let making = Task.detached(priority: .userInitiated) { try Engine() }
         makingEngine = making
+        // None yet at the first launch.
+        if let editsFile, FileManager.default.fileExists(atPath: editsFile.path(percentEncoded: false)) {
+            do {
+                leftAs = try JSONDecoder().decode([String: LeftAs].self, from: Data(contentsOf: editsFile))
+            } catch {
+                fail("Ignored the photos' edits kept from before", error)
+            }
+        }
         Task {
             do {
                 engine = try await making.value
@@ -282,11 +309,79 @@ final class PhotoModel {
 
     // MARK: Opening
 
+    /// The app's folder, Pictures › SpektraMac: where the Open and Save panels start. Nothing is
+    /// copied into it, and photos open from wherever they are.
+    static let homeFolder = URL.picturesDirectory.appending(path: "SpektraMac", directoryHint: .isDirectory)
+
+    /// Makes ``homeFolder`` if it isn't there: the app calls it as it launches.
+    func makeHomeFolder() {
+        do {
+            try FileManager.default.createDirectory(at: Self.homeFolder, withIntermediateDirectories: true)
+        } catch {
+            fail("Couldn't make the SpektraMac folder in Pictures", error)
+        }
+    }
+
+    /// The photos opened together, in the order chosen (``photoOrder``): several chosen at once, or
+    /// the images in a folder. One for a photo opened alone. With more than one, the strip in the
+    /// toolbar shows them (``PhotoStrip``).
+    private(set) var photos: [URL] = []
+    /// How many times ``photos`` have been set, opened or put in another order: the strip is made
+    /// anew for each, at its open photo. A number to tell them by, as comparing the photos
+    /// themselves costs the strip 1.7 ms each time it's drawn, for 4,080 (`AnyHashable`, on an
+    /// M1 Pro).
+    private(set) var photosOpened = 0
+    /// The order ``photos`` are in, which View › Sort By chooses (``sortPhotos(by:)``): by when
+    /// they were taken until one is chosen. In the app's defaults, for the photos opened after
+    /// this launch too.
+    private(set) var photoOrder = PhotoOrder.dateTaken
+    /// Whether the toolbar shows the thumbnails of ``photos`` (``PhotoStrip``), which View › Show
+    /// Thumbnails chooses: shown until it's hidden. In the app's defaults, as the order is: what
+    /// the window keeps of its own (`SceneStorage`) is gone once the app quits.
+    var showsThumbnails = true {
+        didSet { defaults.set(showsThumbnails, forKey: Self.showsThumbnailsKey) }
+    }
+    private static let showsThumbnailsKey = "showsThumbnails"
+    /// The one of ``photos`` asked for last, which the strip marks: open, still opening, or one
+    /// that didn't open, with the photo before it still the open one. The arrow keys go on from
+    /// it, so past a photo that can't be opened.
+    private(set) var selectedPhoto: URL?
+    /// The one of ``photos`` whose thumbnail the pointer is on in the strip (``PhotoStrip``): the
+    /// window's title names it, in place of the open one. Nil while the pointer is elsewhere.
+    var hoveredPhoto: URL?
+    /// The photo of each folder that was open last, its name by the folder's path: the folder
+    /// opens on it (``open(_:)``). In the app's defaults, as the settings it quit with are. A
+    /// folder moved or renamed, or a share back under another path, opens on its first photo.
+    private var lastPhotos: [String: String] {
+        get { defaults.dictionary(forKey: "lastPhotos") as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: "lastPhotos") }
+    }
+    /// How a photo is left: its edit and its framing.
+    struct LeftAs: Codable, Equatable {
+        var edit: Edit
+        var framing: Framing
+    }
+    /// How each photo changed while it was open was left, by what its file holds (``Photo/key``):
+    /// opening it again restores that, from wherever and under whatever name, after quitting too
+    /// (``editsFile``). A photo only looked at has none: it takes the look of the photo left, each
+    /// time it opens.
+    @ObservationIgnored private var leftAs: [String: LeftAs] = [:]
+    /// How the open photo opened: left the same, with nothing kept, it was only looked at.
+    @ObservationIgnored private var openedAs: LeftAs?
+    /// What was opened with access of its own, kept until the next open: the files chosen, or the
+    /// folder, under whose access its photos are read.
+    @ObservationIgnored private var accessed: [URL] = []
+    /// The photos Finder handed over last, and when (``receive(_:)``).
+    @ObservationIgnored private var handedOver: (photos: [URL], at: ContinuousClock.Instant)?
+    /// The photos of the newest open are being found (``photos(in:)``). Stepping waits till they
+    /// are: a step among the photos about to be replaced would count as the newer open, and drop
+    /// theirs.
+    private var isFindingPhotos = false
     /// How many opens have started: the newest one's photo is the one that shows (``open(_:)``).
     @ObservationIgnored private var opensStarted = 0
-    /// The photos opened lately, newest first, for File › Open Recent: AppKit's list of recent
-    /// documents, which keeps them between launches, with access to them, and fills the Dock
-    /// icon's menu.
+    /// The photos and folders opened lately by name, newest first, for File › Open Recent: AppKit's
+    /// list of recent documents, which keeps them between launches, with access to them, and fills
+    /// the Dock icon's menu.
     private(set) var recentPhotos = NSDocumentController.shared.recentDocumentURLs
 
     func clearRecentPhotos() {
@@ -294,16 +389,375 @@ final class PhotoModel {
         recentPhotos = []
     }
 
-    /// Opens the photo at `url`. Photos chosen while others open show in the order chosen: an
-    /// earlier one still decoding is dropped (a 16-bit TIFF can take seconds, a JPEG chosen after it
-    /// a moment), and one the engine is already opening shows until the later one replaces it.
-    /// "Opening…" stays until the newest is done. An opened photo goes to the top of
-    /// ``recentPhotos``.
+    /// Opens the photo at `url` alone, in place of those open.
     func open(_ url: URL) {
+        open([url])
+    }
+
+    /// Opens the photos at `urls` together, in place of those open: each a photo, or a folder,
+    /// which stands for the images directly in it. The first in the order chosen opens
+    /// (``photoOrder``), or of a folder's the one open last (``lastPhotos``), and the others wait
+    /// in ``photos`` to be chosen. Where there's none to open, or the one opened alone can't be,
+    /// those open stay.
+    func open(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        // Files and folders from the Open panel and Open Recent are security-scoped; dropped ones
+        // and those sent by Finder or the Dock are already accessible. Kept open while the photos
+        // are: a folder's are read under its access, having none of their own.
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+        opensStarted += 1
+        let generation = opensStarted
+        isLoading = true
+        isFindingPhotos = true
+        errorMessage = nil
+        Task {
+            do {
+                let (found, folders) = try await Self.photos(in: urls, by: photoOrder)
+                // Opened since: that open has its own access.
+                guard generation == opensStarted else {
+                    scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                isFindingPhotos = false
+                if found.count > 1 {
+                    note("Found \(found.count) photos")
+                }
+                // What's to open again from Open Recent is what was opened by name: a folder, and
+                // of the photos the first, not the photo a folder starts on.
+                if addsToRecentPhotos {
+                    folders.forEach { NSDocumentController.shared.noteNewRecentDocumentURL($0) }
+                    recentPhotos = NSDocumentController.shared.recentDocumentURLs
+                }
+                // A folder starts on the photo of it that was open last, if it's still there. Not
+                // photos opened by name, which start on the first.
+                let last = lastPhotos
+                let start = found.first {
+                    !urls.contains($0) && last[$0.deletingLastPathComponent().path(percentEncoded: false)] == $0.lastPathComponent
+                } ?? found[0]
+                // Several take the place of those open at once, for the strip to show. One alone
+                // does once it has opened: a file that can't be leaves those open as they were.
+                if found.count > 1 {
+                    replacePhotos(with: found, readUnder: scoped)
+                    load(start, notesRecent: urls.contains(start))
+                } else {
+                    load(start, notesRecent: urls.contains(start), aloneUnder: scoped)
+                }
+            } catch {
+                scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+                guard generation == opensStarted else { return }
+                isLoading = false
+                isFindingPhotos = false
+                // A photo still opening was dropped for this open: the strip marks the open one.
+                selectedPhoto = photo?.url
+                fail("Couldn't open \(urls.count == 1 ? "“\(urls[0].lastPathComponent)”" : "the photos")", error, alert: true)
+            }
+        }
+    }
+
+    /// Puts `found` in place of the photos open, read under `access`, which is kept until the
+    /// next take their place.
+    private func replacePhotos(with found: [URL], readUnder access: [URL]) {
+        accessed.forEach { $0.stopAccessingSecurityScopedResource() }
+        accessed = access
+        photos = found
+        photosOpened += 1
+    }
+
+    /// A folder with no photo to open.
+    private struct NoPhotosError: LocalizedError {
+        var errorDescription: String? { "There are no photos directly in it." }
+    }
+
+    /// The photos `urls` stand for, in `order`, each once: a file as it's given, and for a folder
+    /// the images directly in it, not those in its folders. With them, the folders among `urls`.
+    /// Away from the main actor: a folder on a server takes a while to list. Throws
+    /// ``NoPhotosError`` for no photos.
+    @concurrent nonisolated private static func photos(in urls: [URL], by order: PhotoOrder) async throws -> (photos: [URL], folders: [URL]) {
+        var photos: [URL] = []
+        var folders: [URL] = []
+        for url in urls {
+            guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+                photos.append(url)
+                continue
+            }
+            folders.append(url)
+            // With the date to sort by, which then comes with the listing.
+            let keys = [.contentTypeKey] + (order.dateKey.map { [$0] } ?? [])
+            let files = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: .skipsHiddenFiles)
+            // A file whose type can't be read isn't one to list as a photo.
+            photos += files.filter { (try? $0.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) == true }
+        }
+        var seen: Set<URL> = []
+        photos = photos.filter { seen.insert($0.standardizedFileURL).inserted }
+        guard !photos.isEmpty else { throw NoPhotosError() }
+        return (await sorted(photos, by: order), folders)
+    }
+
+    /// `photos` in `order`: by name as Finder sorts names, or by a date, the newest first: when
+    /// they were taken, or a date of the files'. Those of one date come by name, and so do those
+    /// of none, last (a photo may not say when it was taken, and a server may keep no date
+    /// added). Away from the main actor: a server takes a while to say the dates.
+    @concurrent nonisolated private static func sorted(_ photos: [URL], by order: PhotoOrder) async -> [URL] {
+        func isBefore(_ one: URL, _ other: URL) -> Bool {
+            one.lastPathComponent.localizedStandardCompare(other.lastPathComponent) == .orderedAscending
+        }
+        guard order != .name else { return photos.sorted(by: isBefore) }
+        // Each photo's date read once, not at every comparison.
+        let dated = photos.map { url in
+            let date = if let key = order.dateKey {
+                (try? url.resourceValues(forKeys: [key]))?.allValues[key] as? Date
+            } else {
+                dateTaken(of: url)
+            }
+            return (url: url, date: date ?? .distantPast)
+        }
+        return dated.sorted { $0.date == $1.date ? isBefore($0.url, $1.url) : $0.date > $1.date }.map(\.url)
+    }
+
+    /// How Exif writes a date, "2024:05:01 12:34:56", with no time zone. Read strictly: a camera
+    /// whose clock was never set writes "0000:00:00 00:00:00", which is no date.
+    nonisolated private static let exifDate = Date.ParseStrategy(
+        format: "\(year: .defaultDigits):\(month: .twoDigits):\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+        timeZone: .gmt, isLenient: false)
+
+    /// When the photo at `url` was taken, by its camera's clock: Exif's DateTimeOriginal, with its
+    /// fraction of a second, which tells a burst's frames apart. Nil where the photo doesn't say.
+    /// ImageIO reads it from the start of the file, not the image: 0.13 ms each for 4,000 small
+    /// JPEGs just written, half a second in all, on an M1 Pro. Not timed for a camera's RAW
+    /// files, or on a server.
+    nonisolated private static func dateTaken(of url: URL) -> Date? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+              let written = exif[kCGImagePropertyExifDateTimeOriginal] as? String,
+              let date = try? Date(written, strategy: exifDate) else { return nil }
+        let fraction = (exif[kCGImagePropertyExifSubsecTimeOriginal] as? String).flatMap { Double("0." + $0) } ?? 0
+        return date + fraction
+    }
+
+    private static let photoOrderKey = "photoOrder"
+
+    /// The order can be chosen: not till the photos just opened are found, which are being put in
+    /// the order it was.
+    var canSortPhotos: Bool { !isFindingPhotos }
+
+    /// Puts ``photos`` in `order`, those open, with the open one still open, and those opened
+    /// from now on.
+    func sortPhotos(by order: PhotoOrder) {
+        guard canSortPhotos, order != photoOrder else { return }
+        photoOrder = order
+        defaults.set(order.rawValue, forKey: Self.photoOrderKey)
+        let unsorted = photos
+        guard unsorted.count > 1 else { return }
+        Task {
+            let sorted = await Self.sorted(unsorted, by: order)
+            // Opened, or sorted again, since: those are in the order chosen last.
+            guard photos == unsorted, photoOrder == order else { return }
+            photos = sorted
+            photosOpened += 1
+        }
+    }
+
+    /// How long after photos are handed over those handed over next still belong with them
+    /// (``receive(_:)``).
+    private static let handOverWindow = Duration.milliseconds(500)
+
+    /// Takes the photos Finder's Open With or the Dock icon hands over. Those chosen together
+    /// arrive in more than one call, the first of them last (80–230 ms apart on macOS 27.2,
+    /// through SwiftUI's app delegate), so a call within ``handOverWindow`` of the last opens its
+    /// photos with that one's, not in place of them.
+    func receive(_ urls: [URL]) {
+        let now = ContinuousClock.now
+        if let last = handedOver, now - last.at < Self.handOverWindow {
+            handedOver = (last.photos + urls, now)
+        } else {
+            handedOver = (urls, now)
+        }
+        open(handedOver?.photos ?? urls)
+    }
+
+    /// More than one photo is open, to choose between. Not in crop mode, which a photo opening
+    /// ends with its crop dropped, nor while one saves, as the engine renders the photo it has,
+    /// nor till the photos just opened are found.
+    var canChoosePhoto: Bool { photos.count > 1 && !isCropping && savePhase == nil && !isFindingPhotos }
+
+    /// Opens `url`, one of ``photos``, unless it's the one asked for last.
+    func choose(_ url: URL) {
+        guard canChoosePhoto, url != selectedPhoto else { return }
+        go(to: url)
+    }
+
+    /// Opens `url`, one of ``photos``. The open photo, gone back to from one that didn't open, is
+    /// there already: the strip's mark alone goes back to it.
+    private func go(to url: URL) {
+        guard url != photo?.url || isLoading else {
+            selectedPhoto = url
+            errorMessage = nil
+            return
+        }
+        load(url, notesRecent: false)
+    }
+
+    /// The photo `offset` after the selected one in ``photos``, to step to: none past its ends,
+    /// which don't wrap.
+    private func photo(steppedBy offset: Int) -> URL? {
+        guard canChoosePhoto, let selectedPhoto, let index = photos.firstIndex(of: selectedPhoto),
+              photos.indices.contains(index + offset) else { return nil }
+        return photos[index + offset]
+    }
+
+    func canStep(by offset: Int) -> Bool { photo(steppedBy: offset) != nil }
+
+    /// Opens the photo `offset` after the selected one in ``photos``. While one opens too: the
+    /// newest asked for is the one that shows, so an arrow key can be held down.
+    func step(by offset: Int) {
+        if let url = photo(steppedBy: offset) {
+            go(to: url)
+        }
+    }
+
+    /// The strip's thumbnails of ``photos``, by file: a thumbnail scrolled back to, or the strip
+    /// shown again, has it at once. `NSCache` drops the oldest past 64 MB (about 90 KB each), and
+    /// all of them when memory runs low.
+    @ObservationIgnored private let thumbnails: NSCache<NSURL, CGImage> = {
+        let cache = NSCache<NSURL, CGImage>()
+        cache.totalCostLimit = 64 << 20
+        return cache
+    }()
+
+    /// The strip's thumbnail of `url`, if it's kept.
+    func keptThumbnail(of url: URL) -> CGImage? {
+        thumbnails.object(forKey: url as NSURL)
+    }
+
+    /// The strip's thumbnail of `url`, the photo as macOS shows it, to fit `side` points at
+    /// `scale` pixels a point: the kept one, or Quick Look's, as Finder's are, which macOS keeps
+    /// between launches (56 ms for a 12 MP JPEG the first time and 1–4 ms after, on an M1 Pro).
+    /// Read from the photo itself (``ThumbnailMaker``) where Quick Look has none, which it says
+    /// within a few ms, as of an iPhone's photo 836 pixels wide, or where Quick Look's won't do
+    /// (``ThumbnailMaker/fits(_:pixels:photo:)``). A camera's RAW file is never Quick Look's: of
+    /// an iPhone's DNG, it gave a thumbnail all black and no failure (`QLThumbnailGenerator`,
+    /// macOS 27.2). Its thumbnail is the preview the file holds of itself, where that will do,
+    /// and else read from the photo too. Nil where neither has one, which the Log says, or once
+    /// its thumbnail has scrolled away.
+    func thumbnail(of url: URL, side: CGFloat, scale: CGFloat) async -> CGImage? {
+        if let kept = keptThumbnail(of: url) {
+            return kept
+        }
+        var image: CGImage?
+        let pixels = Int((side * scale).rounded(.up))
+        let isRAW = UTType(filenameExtension: url.pathExtension)?.conforms(to: .rawImage) == true
+        if !isRAW {
+            image = await Self.quickLookThumbnail(of: url, side: side, scale: scale, pixels: pixels)
+            if image == nil, !Task.isCancelled {
+                // For Console alone: a folder of such photos would fill the Log.
+                logger.notice("Quick Look has no thumbnail of \(url.lastPathComponent, privacy: .public) that will do")
+            }
+        }
+        if image == nil {
+            image = await thumbnailMaker.thumbnail(of: url, pixels: pixels, fromItsPreview: isRAW)
+        }
+        guard let image else {
+            if !Task.isCancelled {
+                note("⚠️ No thumbnail of \(url.lastPathComponent)")
+            }
+            return nil
+        }
+        thumbnails.setObject(image, forKey: url as NSURL, cost: image.bytesPerRow * image.height)
+        return image
+    }
+
+    /// Quick Look's thumbnail of `url`, `pixels` on its longer side, or nil where it has none that
+    /// will do. A thumbnail scrolled away takes its request back, which the async call alone
+    /// doesn't: flung through, a long strip's requests would be made ahead of those in view.
+    nonisolated private static func quickLookThumbnail(of url: URL, side: CGFloat, scale: CGFloat, pixels: Int) async -> CGImage? {
+        // Shared with the handler below, which another thread calls: taking a request back is
+        // for a thread other than the one that made it.
+        nonisolated(unsafe) let request = QLThumbnailGenerator.Request(
+            fileAt: url, size: CGSize(width: side, height: side), scale: scale,
+            // The thumbnail alone: asked for any, Quick Look gives the file's icon for a photo
+            // it has no thumbnail of.
+            representationTypes: .thumbnail)
+        let thumbnail = await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return nil as CGImage? }
+            return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).cgImage
+        } onCancel: {
+            QLThumbnailGenerator.shared.cancel(request)
+        }
+        // Of a JPEG that holds its camera's preview, Quick Look can give that: of a Canon EOS
+        // 250D's, 160 × 120 pixels with black bands above and below, where 180 were asked for
+        // (macOS 27.2).
+        guard let thumbnail, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              ThumbnailMaker.fits(thumbnail, pixels: pixels, photo: source) else { return nil }
+        return thumbnail
+    }
+
+    @ObservationIgnored private let thumbnailMaker = ThumbnailMaker()
+
+    /// Makes the thumbnails Quick Look doesn't, away from the main actor and one at a time, which
+    /// an actor sees to. A strip's worth of DNG files read at once on Swift's own threads never
+    /// finish: with all eight of an M1 Pro's held, each waiting in ImageIO's RAW decoder, none
+    /// goes on, and no thumbnail is made after them (macOS 27.2). On eight threads of their own
+    /// they do finish, as up to four on Swift's do, and the photo opening and its original are
+    /// read beside these.
+    actor ThumbnailMaker {
+        /// `url` upright, its longer side `pixels`: ImageIO's reading of the photo itself, as for
+        /// the original (``PhotoModel/decodeOriginal(contentsOf:)``). 5–30 ms for a JPEG and 55 ms
+        /// for a 12 MP DNG on an M1 Pro. Nil for none, or for a thumbnail scrolled away before its
+        /// turn.
+        ///
+        /// `fromItsPreview` takes the preview the file holds of itself instead, where it will do
+        /// (``fits(_:pixels:photo:)``), which needs only that part of the file read: for a
+        /// camera's RAW files, 25–50 MB each and often on a server (0.14 s each for six RAF files
+        /// on one, as measured in #355). ImageIO makes one from the photo where the file holds
+        /// none, as an iPhone's DNG, in the 55 ms. Not tried on a camera's RAF, ARW or NEF file:
+        /// there was none to try.
+        func thumbnail(of url: URL, pixels: Int, fromItsPreview: Bool) -> CGImage? {
+            guard !Task.isCancelled, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            var options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: pixels,
+            ]
+            if fromItsPreview,
+               let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+               Self.fits(preview, pixels: pixels, photo: source) {
+                return preview
+            }
+            options[kCGImageSourceCreateThumbnailFromImageAlways] = true
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+
+        /// Whether `thumbnail` will do for the photo `source` reads, `pixels` on its longer side:
+        /// not if it's smaller, as a camera's preview of 160 pixels, or not the photo's shape
+        /// within a twentieth, padded with black bands or turned otherwise. Reads the photo's
+        /// size, not its image.
+        nonisolated static func fits(_ thumbnail: CGImage, pixels: Int, photo source: CGImageSource) -> Bool {
+            guard max(thumbnail.width, thumbnail.height) >= pixels,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? Double,
+                  let height = properties[kCGImagePropertyPixelHeight] as? Double, width > 0, height > 0 else { return false }
+            // Exif's orientations from 5 lie on a side.
+            let isOnItsSide = (properties[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
+            let shape = isOnItsSide ? height / width : width / height
+            return abs(Double(thumbnail.width) / Double(thumbnail.height) / shape - 1) < 0.05
+        }
+    }
+
+    /// Opens `url`, one of ``photos``, as it was left if it was changed while open before
+    /// (``leftAs``), and otherwise whole, as shot, with the look of the photo left. Photos chosen
+    /// while others open show in the order chosen: an earlier one still decoding is dropped (a
+    /// 16-bit TIFF can take seconds, a JPEG chosen after it a moment), and one the engine is
+    /// already opening shows until the later one replaces it. "Opening…" stays until the newest is
+    /// done. With `notesRecent`, the photo goes to the top of ``recentPhotos``.
+    ///
+    /// `aloneUnder` is for a photo opened alone, with the access it's read under: it takes the
+    /// place of ``photos`` once it has opened, and leaves them as they were if it can't.
+    private func load(_ url: URL, notesRecent: Bool, aloneUnder access: [URL]? = nil) {
         // The open photo's framing is as it was, should this one fail to open.
         cancelCropping()
-        // Files from the Open panel and Open Recent are security-scoped; dropped files and those
-        // sent by Finder or the Dock are already accessible.
+        selectedPhoto = url
+        // Access of its own, if it has any, though it's kept since the photos opened: this open may
+        // still be reading after the next has replaced them, and stopped theirs.
         let scoped = url.startAccessingSecurityScopedResource()
         opensStarted += 1
         let generation = opensStarted
@@ -316,10 +770,14 @@ final class PhotoModel {
                     isLoading = false
                 }
             }
+            // Kept once the photo has taken the others' place (``replacePhotos(with:readUnder:)``):
+            // ended here if it didn't open, or another was asked for first.
+            var access = access
+            defer { access?.forEach { $0.stopAccessingSecurityScopedResource() } }
             do {
                 let engine = try await makingEngine.value
-                let (image, metadata) = try await Task.detached(priority: .userInitiated) {
-                    (try RGBImage.decode(contentsOf: url), PhotoMetadata(contentsOf: url))
+                let (image, metadata, key) = try await Task.detached(priority: .userInitiated) {
+                    (try RGBImage.decode(contentsOf: url), PhotoMetadata(contentsOf: url), try Self.key(of: url))
                 }.value
                 guard generation == opensStarted else { return }
                 // The engine opens the photo once it's done rendering the last one: stop that.
@@ -327,28 +785,52 @@ final class PhotoModel {
                 stripTask?.cancel()
                 stripTask = nil
                 stopPreloading()
+                // Framed as it was left, or as it is if it's the open photo, opened again. Nothing
+                // frames the open photo while one opens, so it's the same once the engine is done.
+                let framing = (key == photo?.key ? askedFraming : leftAs[key]?.framing) ?? .whole
                 let opened: Engine.OpenedPhoto
                 do {
-                    opened = try await engine.open(image)
+                    opened = try await engine.open(image, framed: framing)
                 } catch {
                     // The engine keeps the open photo: its renders, stopped above, start again.
                     scheduleRender()
                     throw error
                 }
                 self.metadata = metadata
-                // Every photo opens as shot, with nothing to undo: the last photo's changes were its
-                // own, and Undo would bring its exposure back with them.
+                // Every photo opens with nothing to undo: the last photo's changes were its own, and
+                // Undo would bring its exposure back with them. The photo left keeps its edit to go
+                // back to, as it is now: it may have changed while this one opened.
                 undoManager?.removeAllActions()
                 undoManager?.disableUndoRegistration()
-                exposureEV = 0
+                // A menu open across the opening has the photo left showing what its pointer is
+                // on: it's left as it was before the menu. A slider held has changed it.
+                if let before = editBeforeChange, !isAdjusting {
+                    edit = before
+                }
+                keepEdit()
+                edit = leftAs[key]?.edit ?? Edit(controls: controls)
                 undoManager?.enableUndoRegistration()
-                askedFraming = .whole
-                photo = Photo(name: url.lastPathComponent, width: opened.width, height: opened.height,
+                // What's held or open goes on with this photo, and undoes to how it opened: not to
+                // the edit of the photo left.
+                if editBeforeChange != nil {
+                    editBeforeChange = edit
+                }
+                askedFraming = framing
+                openedAs = LeftAs(edit: edit, framing: framing)
+                photo = Photo(url: url, key: key, width: opened.width, height: opened.height,
                               previewWidth: opened.previewWidth, previewHeight: opened.previewHeight,
                               metering: opened.metering, meteringOverlays: opened.meteringOverlays,
-                              wholeWidth: opened.width, wholeHeight: opened.height)
+                              wholeWidth: opened.wholeWidth, wholeHeight: opened.wholeHeight, framing: framing)
+                // Unless others were opened while the engine opened this one: it shows until
+                // theirs does, and they stay.
+                if let alone = access, generation == opensStarted {
+                    replacePhotos(with: [url], readUnder: alone)
+                    access = nil
+                }
                 note("Opened \(url.lastPathComponent) (\(opened.width) × \(opened.height))")
-                if addsToRecentPhotos {
+                // By the photo's own path, as ``open(_:)`` looks for it.
+                lastPhotos[url.deletingLastPathComponent().path(percentEncoded: false)] = url.lastPathComponent
+                if addsToRecentPhotos && notesRecent {
                     NSDocumentController.shared.noteNewRecentDocumentURL(url)
                     recentPhotos = NSDocumentController.shared.recentDocumentURLs
                 }
@@ -356,8 +838,39 @@ final class PhotoModel {
             } catch {
                 // A photo chosen since says how it went instead.
                 guard generation == opensStarted else { return }
+                // The strip's mark stays on it, if it's one of those open: the arrow keys go on
+                // from it. A photo opened alone isn't, and the mark goes back to the open one.
+                if !photos.contains(url) {
+                    selectedPhoto = photo?.url
+                }
                 fail("Couldn't open “\(url.lastPathComponent)”", error, alert: true)
             }
+        }
+    }
+
+    /// What the file at `url` holds, as a number of its own: the SHA-256 of its bytes, in hex as
+    /// `shasum -a 256` prints it. The same for the same file wherever it lies and whatever it's
+    /// called, and another once anything in it changes. Of the file as it is, not its pixels: no
+    /// decoding, and none that an update to macOS could change. 0.03 s for an 11 MB DNG and 0.08 s
+    /// for a 150 MB file, on an M1 Pro's own disk.
+    nonisolated private static func key(of url: URL) throws -> String {
+        try SHA256.hash(data: Data(contentsOf: url, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Keeps how the open photo is left (``leftAs``), unless it's as it opened with nothing kept:
+    /// one only looked at. Called as the photo is left, once the next has opened, and as the app
+    /// quits, and written to ``editsFile`` then: each photo's as it's left, not all at the quit.
+    func keepEdit() {
+        guard let photo else { return }
+        let left = LeftAs(edit: edit, framing: askedFraming)
+        guard left != leftAs[photo.key], leftAs[photo.key] != nil || left != openedAs else { return }
+        leftAs[photo.key] = left
+        guard let editsFile else { return }
+        do {
+            try FileManager.default.createDirectory(at: editsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(leftAs).write(to: editsFile, options: .atomic)
+        } catch {
+            fail("Couldn't keep the edit of \(photo.name)", error)
         }
     }
 
@@ -377,6 +890,9 @@ final class PhotoModel {
                     updateOriginal()
                 }
             } catch {
+                // Another photo's since: its folder's access may have ended under this read, and
+                // the failure would show under that photo's name.
+                guard photo?.id == id else { return }
                 fail("Could not read the original of \(url.lastPathComponent)", error)
             }
         }
@@ -711,18 +1227,26 @@ final class PhotoModel {
         return -horizon.angle.converted(to: .degrees).value
     }
 
-    /// Something to reset: the photo is framed, or what's marked isn't all of it.
+    /// Something to reset: what's marked isn't all of the photo, unturned.
     var canResetCrop: Bool {
         guard isCropping, !isLeavingCropMode else { return false }
-        return framingBeforeCropping != .whole || framingToKeep != .whole
+        return framingToKeep != .whole
     }
 
-    /// Ends crop mode with all of the photo kept, unturned: one step to undo, as ``endCropping()``.
-    /// The frame stays as marked until the photo shows, so Done doesn't start to grow out of Crop
-    /// meanwhile.
+    /// Marks all of the photo again, unturned and unstraightened, in the shape it was shot in.
+    /// Crop mode stays: Done keeps that, or another crop marked from it, and Cancel still leaves
+    /// the photo as it was.
     func resetCrop() {
         guard canResetCrop else { return }
-        setFraming(.whole, from: framingBeforeCropping, named: "Crop")
+        // A turn to the horizon under way would straighten it again.
+        horizonTurn?.cancel()
+        horizonTurn = nil
+        endStraightening()
+        markedFraming = .whole
+        markedFraming.crop = cropBounds
+        frameIsSet = false
+        setCropShape(.asShot, upright: false, typed: nil)
+        findHorizon()
     }
 
     /// What's marked differs from the framing as crop mode began: ``endCropping()`` would change it.
@@ -822,7 +1346,7 @@ final class PhotoModel {
                 // turned from it where it shows all of that, else nothing.
                 displayImage = displayImage.flatMap { Self.cut($0, framed: shown.framing, to: framing,
                                                                of: shown.wholeBounds.size) }
-                self.photo = Photo(id: shown.id, name: shown.name, width: opened.width, height: opened.height,
+                self.photo = Photo(id: shown.id, url: shown.url, key: shown.key, width: opened.width, height: opened.height,
                                    previewWidth: opened.previewWidth, previewHeight: opened.previewHeight,
                                    metering: opened.metering, meteringOverlays: opened.meteringOverlays,
                                    wholeWidth: shown.wholeWidth, wholeHeight: shown.wholeHeight, framing: framing)
@@ -1235,6 +1759,7 @@ final class PhotoModel {
         panel.showsContentTypes = true
         panel.nameFieldStringValue = "\((photo.name as NSString).deletingPathExtension) – \(filmName).jpg"
         panel.canCreateDirectories = true
+        panel.directoryURL = Self.homeFolder
         Task {
             guard let url = await destination(from: panel) else { return }
             let type = UTType(filenameExtension: url.pathExtension) ?? .jpeg
@@ -1600,6 +2125,28 @@ final class PhotoModel {
         note("⚠️ \(errorMessage ?? context)")
         if alert {
             failure = Failure(title: "\(context).", message: error.localizedDescription)
+        }
+    }
+}
+
+/// The orders the photos opened together can be in (``PhotoModel/photoOrder``): by name, by when
+/// they were taken, or by a date of the file's, under Finder's names for those in its View ›
+/// Sort By. By a date, the newest first.
+nonisolated enum PhotoOrder: String, CaseIterable {
+    case name = "Name"
+    case dateTaken = "Date Taken"
+    case dateAdded = "Date Added"
+    case dateModified = "Date Modified"
+    case dateCreated = "Date Created"
+
+    /// The date of a file it sorts by: none for the name, or for when the photo was taken, which
+    /// the photo says, not the file.
+    var dateKey: URLResourceKey? {
+        switch self {
+        case .name, .dateTaken: nil
+        case .dateAdded: .addedToDirectoryDateKey
+        case .dateModified: .contentModificationDateKey
+        case .dateCreated: .creationDateKey
         }
     }
 }
