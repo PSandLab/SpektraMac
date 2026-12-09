@@ -8,12 +8,19 @@ on:
 
 jobs:
   build:
-    runs-on: xcode-27   # Apple Silicon, macOS 27, Xcode 27
-    timeout-minutes: 45
+    runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: Probe
+        run: |
+          sw_vers; uname -m; ls /Applications | grep -i xcode; xcodebuild -version; xcodebuild -showsdks | grep -i macos
+          grep -m3 -i -E 'MACOSX_DEPLOYMENT_TARGET|SWIFT_VERSION' SpektraMac.xcodeproj/project.pbxproj
+      - name: Stop here
+        run: exit 0
 
       - name: Build (ad-hoc signed, Release)
+        if: false
         run: |
           xcodebuild \
             -project SpektraMac.xcodeproj \
@@ -27,11 +34,13 @@ jobs:
             build
 
       - name: Zip the app
+        if: false
         run: |
           ditto -c -k --sequesterRsrc --keepParent \
             build/Build/Products/Release/SpektraMac.app SpektraMac.app.zip
 
       - uses: actions/upload-artifact@v4
+        if: false
         with:
           name: SpektraMac-macOS
           path: SpektraMac.app.zip
