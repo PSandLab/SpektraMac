@@ -1,3 +1,4 @@
+import OSLog
 import SpektraEngine
 import SwiftUI
 
@@ -18,67 +19,7 @@ struct SpektraMacApp: App {
         // Launched by the UI tests, at its default size and place, which it doesn't keep: a saved
         // window size changes what the accessibility audit finds (#337).
         .restorationBehavior(AppDelegate.isUITesting ? .disabled : .automatic)
-        .commands {
-            // Nothing here prints.
-            CommandGroup(replacing: .printItem) {}
-            CommandGroup(after: .newItem) {
-                Button("Open…", systemImage: "folder") { model.isImporting = true }
-                    .keyboardShortcut("o", modifiers: .command)
-                Menu("Open Recent", systemImage: "clock") {
-                    ForEach(model.recentPhotos, id: \.self) { url in
-                        Button(url.lastPathComponent) { model.open(url) }
-                    }
-                    Divider()
-                    Button("Clear Menu") { model.clearRecentPhotos() }
-                        .disabled(model.recentPhotos.isEmpty)
-                }
-                Divider()
-                Button("Save…", systemImage: "square.and.arrow.down") { model.save() }
-                    .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!model.canSave)
-                Button("Export LUT…", systemImage: "cube") { model.exportLUT() }
-                    .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .disabled(!model.canExportLUT)
-                Button("Cancel", systemImage: "xmark.circle") { model.cancel() }
-                    .keyboardShortcut(".", modifiers: .command)
-                    .disabled(!model.canCancel)
-            }
-            InspectorCommands()
-            ViewCommands(model: model)
-            // The user guide on GitHub: there's no help book.
-            CommandGroup(replacing: .help) {
-                Link("SpektraMac Help", destination: URL(string: "https://github.com/nainajnahO/SpektraMac/blob/main/docs/guide.md")!)
-                    .keyboardShortcut("?", modifiers: .command)
-            }
-            // The toolbar's Crop: ⌘K, as in Preview. Off keeps the crop. The turns as Preview's: in
-            // crop mode the part marked turns, otherwise the photo at once.
-            CommandMenu("Image") {
-                Toggle("Crop", isOn: Binding { model.isCropping } set: { crops in
-                    if crops { model.beginCropping() } else { model.endCropping() }
-                })
-                .keyboardShortcut("k")
-                .disabled(!model.canCrop)
-                Divider()
-                Button("Rotate Left") { model.turn(left: 1) }
-                    .keyboardShortcut("l")
-                    .disabled(!model.canTurn)
-                Button("Rotate Right") { model.turn(left: -1) }
-                    .keyboardShortcut("r")
-                    .disabled(!model.canTurn)
-            }
-            CommandMenu("Preset") {
-                Group {
-                    Button("Open Preset…") { model.isImportingPreset = true }
-                        .keyboardShortcut("o", modifiers: [.command, .shift])
-                    Button("Save Preset…") { model.savePreset() }
-                        .keyboardShortcut("s", modifiers: [.command, .shift])
-                    Divider()
-                    MakeDefaultButton(model: model)
-                    Button("Restore Factory Defaults") { model.restoreFactoryDefaults() }
-                }
-                .disabled(!model.canUsePresets)
-            }
-        }
+        .commands { AppCommands(model: model) }
 
         // A window of its own: the settings have the main window's inspector.
         Window("Log", id: "log") {
@@ -92,9 +33,85 @@ struct SpektraMacApp: App {
     }
 }
 
+/// The menus' commands, but for the View menu's (``ViewCommands``). Of their own rather than in the
+/// scene's body, so a change to what they read evaluates them alone, not the windows too, and the
+/// tests can check what they read (#403). Nothing here reads the controls (#386).
+struct AppCommands: Commands {
+    let model: PhotoModel
+
+    var body: some Commands {
+        // Nothing here prints.
+        CommandGroup(replacing: .printItem) {}
+        CommandGroup(after: .newItem) {
+            Button("Open…", systemImage: "folder") { model.isImporting = true }
+                .keyboardShortcut("o", modifiers: .command)
+            Menu("Open Recent", systemImage: "clock") {
+                ForEach(model.recentPhotos, id: \.self) { url in
+                    Button(url.lastPathComponent) { model.open(url) }
+                }
+                Divider()
+                Button("Clear Menu") { model.clearRecentPhotos() }
+                    .disabled(model.recentPhotos.isEmpty)
+            }
+            Divider()
+            Button("Save…", systemImage: "square.and.arrow.down") { model.save() }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!model.canSave)
+            Button("Export LUT…", systemImage: "cube") { model.exportLUT() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(!model.canExportLUT)
+            Button("Cancel", systemImage: "xmark.circle") { model.cancel() }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!model.canCancel)
+        }
+        InspectorCommands()
+        ViewCommands(model: model)
+        // The user guide on GitHub: there's no help book.
+        CommandGroup(replacing: .help) {
+            Link("SpektraMac Help", destination: URL(string: "https://github.com/nainajnahO/SpektraMac/blob/main/docs/guide.md")!)
+                .keyboardShortcut("?", modifiers: .command)
+        }
+        // The toolbar's Crop: ⌘K, as in Preview. Off keeps the crop. The turns as Preview's: in
+        // crop mode the part marked turns, otherwise the photo at once.
+        CommandMenu("Image") {
+            Toggle("Crop", isOn: Binding { model.isCropping } set: { crops in
+                if crops { model.beginCropping() } else { model.endCropping() }
+            })
+            .keyboardShortcut("k")
+            .disabled(!model.canCrop)
+            Divider()
+            Button("Rotate Left") { model.turn(left: 1) }
+                .keyboardShortcut("l")
+                .disabled(!model.canTurn)
+            Button("Rotate Right") { model.turn(left: -1) }
+                .keyboardShortcut("r")
+                .disabled(!model.canTurn)
+        }
+        CommandMenu("Preset") {
+            Group {
+                Button("Open Preset…") { model.isImportingPreset = true }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("Save Preset…") { model.savePreset() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                Divider()
+                MakeDefaultButton(model: model)
+                Button("Restore Factory Defaults") { model.restoreFactoryDefaults() }
+            }
+            .disabled(!model.canUsePresets)
+        }
+    }
+}
+
+/// Whether the window's views log each evaluation of their body, with what changed it (SwiftUI's
+/// `_logChanges()`): only while the evaluation tests count them (#403), as each costs a log entry.
+enum Evaluations {
+    static var areLogged = false
+}
+
 /// Preset › Make Default for the film, in a view of its own: its title reads the film from the
 /// controls, and read in the scene's body, every step of a slider evaluated the menus and the
-/// windows again (#386), as Print | Film once did the toolbar (``ShowPicker``).
+/// windows again (#386), as Print | Film once did the toolbar (``ShowPicker``). Read in
+/// ``AppCommands``' body, it would evaluate all the menus again (`EvaluationTests`).
 private struct MakeDefaultButton: View {
     let model: PhotoModel
 
@@ -110,6 +127,7 @@ struct ViewCommands: Commands {
     @FocusedValue(\.settingsCategory) private var category
     @FocusedValue(\.showsSettings) private var showsSettings
     @FocusedValue(\.canvasZoom) private var canvasZoom
+    @FocusedValue(\.showsThumbnails) private var showsThumbnails
 
     var body: some Commands {
         CommandGroup(before: .toolbar) {
@@ -151,6 +169,26 @@ struct ViewCommands: Commands {
                 .keyboardShortcut("m", modifiers: [])
                 .disabled(model.original == nil || model.isCropping)
             Divider()
+            // Through the photos opened together, as ← and → on the canvas. With ⌘: unmodified,
+            // the arrows would be taken from the sliders and the fields.
+            Button("Previous Photo") { model.step(by: -1) }
+                .keyboardShortcut("[")
+                .disabled(!model.canStep(by: -1))
+            Button("Next Photo") { model.step(by: 1) }
+                .keyboardShortcut("]")
+                .disabled(!model.canStep(by: 1))
+            // The toolbar's strip of them, while there are photos for it: the one way to hide it.
+            Toggle("Show Thumbnails", isOn: Binding { showsThumbnails?.wrappedValue == true } set: {
+                showsThumbnails?.wrappedValue = $0
+            })
+                .disabled(showsThumbnails == nil)
+            // The order of the photos opened together, under Finder's names for its own: which of
+            // them a folder has there, an app isn't told.
+            Picker("Sort By", selection: Binding { model.photoOrder } set: { model.sortPhotos(by: $0) }) {
+                ForEach(PhotoOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+                .disabled(!model.canSortPhotos)
+            Divider()
         }
     }
 }
@@ -160,12 +198,13 @@ struct ViewCommands: Commands {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Launched by the UI tests (`-UITesting YES`), the app starts from the film's defaults, in
     /// settings of its own emptied at each launch, with its windows at their default size, and
-    /// leaves its photos out of Open Recent: the test build shares the installed app's container,
-    /// and a run leaves its settings as they were (#337).
+    /// leaves its photos out of Open Recent and their edits unkept: a test build from Xcode shares
+    /// the installed app's container (`tools/test.sh`'s has a bundle id of its own), and a run
+    /// leaves its settings as they were (#337).
     static let isUITesting = UserDefaults.standard.bool(forKey: "UITesting")
 
     let model: PhotoModel = {
-        guard AppDelegate.isUITesting else { return PhotoModel() }
+        guard AppDelegate.isUITesting else { return PhotoModel(editsFile: PhotoModel.editsFile) }
         // Nil only for the app's own domain or the global one.
         let defaults = UserDefaults(suiteName: "UITesting")!
         defaults.removePersistentDomain(forName: "UITesting")
@@ -179,6 +218,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
         case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
         default: break
+        }
+        model.makeHomeFolder()
+        // In place of AppKit's handler, which hands the photos to SwiftUI: before passing them on
+        // to `application(_:open:)`, SwiftUI closed the main window and opened it again for each
+        // of them, about 0.1 s apiece on the main thread, half a minute for 300 (#429).
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(openDocuments(_:withReplyEvent:)),
+                                                     forEventClass: AEEventClass(kCoreEventClass),
+                                                     andEventID: AEEventID(kAEOpenDocuments))
+    }
+
+    /// Photos sent by Finder's Open With and the Dock icon (the app's document types), in an Open
+    /// Documents event. The main window comes to the front to show them, as it did through SwiftUI,
+    /// and opens if it was closed or the photos launched the app.
+    @objc private func openDocuments(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        // A list of files, or one file alone.
+        guard let files = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?
+            .coerce(toDescriptorType: DescType(typeAEList)) else { return }
+        let urls = (0..<files.numberOfItems).compactMap { files.atIndex($0 + 1)?.fileURLValue }
+        model.receive(urls)
+        // SwiftUI keeps the window when it's closed, named by the scene's id.
+        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        // None when the photos launched the app: SwiftUI opens its window at launch only for an
+        // Open Application event, which a launch by photos doesn't send. It opens it when asked to
+        // reopen, as by a click on the Dock icon: once the launch is done, the app asks itself.
+        // Tried first: `.defaultLaunchBehavior(.presented)` on the scene, and calling
+        // `applicationShouldHandleReopen` on SwiftUI's delegate, opened nothing (macOS 27.2).
+        let reopen = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+                                            eventID: AEEventID(kAEReopenApplication),
+                                            targetDescriptor: .currentProcess(),
+                                            returnID: AEReturnID(kAutoGenerateReturnID),
+                                            transactionID: AETransactionID(kAnyTransactionID))
+        DispatchQueue.main.async {
+            do {
+                _ = try reopen.sendEvent(options: .noReply, timeout: TimeInterval(kAEDefaultTimeout))
+            } catch {
+                Logger(subsystem: "nainajnahO.SpektraMac", category: "app")
+                    .error("Couldn't open the window for the photos: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -194,5 +274,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         model.storeSettings()
+        model.keepEdit()
     }
 }
