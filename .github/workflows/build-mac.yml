@@ -1,6 +1,11 @@
 # Builds SpektraMac on a GitHub macOS 27 runner and uploads SpektraMac.app.zip as an artifact.
 name: Build SpektraMac
 
+# Keep only the newest requested build for each branch.
+concurrency:
+  group: spektramac-build-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main]
